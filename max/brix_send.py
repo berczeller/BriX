@@ -23,7 +23,7 @@ except ImportError:  # older Max
 import brix_max
 
 VERSION = brix_max.VERSION
-JOB_VERSION = 2
+JOB_VERSION = 3
 JOB_DIR = brix_max.JOB_DIR
 HEARTBEAT_MAX_AGE = 10.0
 TEMP_PREFIX = "BRIX"
@@ -277,7 +277,7 @@ def material_info(m, log):
     info = {"name": str(m.name), "base_color": [0.8, 0.8, 0.8, 1.0], "metallic": 0.0,
             "roughness": 0.5, "textures": {}, "channels": {},
             # PBR materials list their maps explicitly; older ones may rely on file names
-            "explicit": cls in (rt.PBRMetalRough, rt.PhysicalMaterial)}
+            "explicit": cls in (rt.PBRMetalRough, rt.PBRSpecGloss, rt.PhysicalMaterial)}
     tx, ch = info["textures"], info["channels"]
 
     def tex(prop):
@@ -295,7 +295,12 @@ def material_info(m, log):
         gloss_mode = int(m.useGlossiness) == 1
     else:
         gloss_mode = bool(_get(m, "roughness_inv") or False)
-    if rough is not None:
+    spec_gloss = cls == rt.PBRSpecGloss
+    if spec_gloss:  # glossiness 0-1, or roughness when the switch says so
+        g = float(m.glossiness)
+        info["roughness"] = 1.0 - g if gloss_mode else g
+        info["specular"] = _color(m.Specular)
+    elif rough is not None:
         info["roughness"] = 1.0 - float(rough) if gloss_mode else float(rough)
     elif _has(m, "glossiness"):  # Standard material, 0-100
         info["roughness"] = 1.0 - float(m.glossiness) / 100.0
@@ -321,9 +326,18 @@ def material_info(m, log):
         if p:
             ch[value] = [p, c]
             tx.setdefault(value, p)
-    p, c = tex("roughness_map")
+    p, c = tex("glossiness_map" if spec_gloss else "roughness_map")
     if p:
         ch["gloss" if gloss_mode else "rough"] = [p, c]
+    if spec_gloss:
+        p, c = tex("specular_map")
+        if p:
+            ch["specular"] = [p, c]
+            if ch.get("gloss") == [p, "A"]:
+                tx["sg"] = p  # one packed map, like the _sg textures
+    p, _c = tex("displacement_map")
+    if p:
+        tx["height"] = p
 
     p, _c = tex("emit_color_map")
     if p:

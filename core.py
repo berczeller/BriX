@@ -20,7 +20,7 @@ from . import textures
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "blender_manifest.toml"), "rb") as _fh:
     ADDON_VERSION = tomllib.load(_fh)["version"]
 
-JOB_VERSION = 2
+JOB_VERSION = 3
 GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 TEMP_PREFIX = "BRIX_"
 HEARTBEAT_MAX_AGE = 10.0  # seconds; a Max listener older than this is considered gone
@@ -537,6 +537,7 @@ def export_job(context, settings):
                     add_leaf_bones=False,
                     bake_anim=False,
                     colors_type='SRGB',
+                    prioritize_active_color=True,  # Max uses the first colour attribute: make it the active one
                 )
         else:
             fbx_path = None

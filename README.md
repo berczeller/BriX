@@ -1,6 +1,6 @@
 # BriX
 
-![Blender](https://img.shields.io/badge/Blender-5.2%2B-7fd3ff?style=flat-square) ![3ds Max](https://img.shields.io/badge/3ds%20Max-2027-ff8fa3?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-x64-1a9fff?style=flat-square) ![Python](https://img.shields.io/badge/Python-3-c4a7ff?style=flat-square) ![Version](https://img.shields.io/badge/version-0.2.0-ffc36b?style=flat-square) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-6fd6a0?style=flat-square)
+![Blender](https://img.shields.io/badge/Blender-5.2%2B-7fd3ff?style=flat-square) ![3ds Max](https://img.shields.io/badge/3ds%20Max-2027-ff8fa3?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-x64-1a9fff?style=flat-square) ![Python](https://img.shields.io/badge/Python-3-c4a7ff?style=flat-square) ![Version](https://img.shields.io/badge/version-0.3.0-ffc36b?style=flat-square) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-6fd6a0?style=flat-square)
 
 ---
 
@@ -38,11 +38,11 @@ Every FBX trip from Blender to 3ds Max ended with me fixing pivots and smoothing
 
 ## Install
 
-1. Download `BriX-0.2.0.zip` from the Releases page.
+1. Download `BriX-0.3.0.zip` from the Releases page.
 2. In Blender, go to **Edit > Preferences > Get Extensions**, open the dropdown at the top right, pick **Install from Disk...** and select the zip.
 3. In **Edit > Preferences > Add-ons > BriX**, set **3ds Max executable** if your `3dsmax.exe` isn't at `C:\Program Files\Autodesk\3ds Max 2027\3dsmax.exe`.
 4. Leave **Max user scripts folder** empty unless the label says "not found" or your Max uses a language folder other than `ENU`. Then point it at your `scripts` folder.
-5. Click **Install 3ds Max Listener** and restart 3ds Max. The MAXScript Listener prints `[BriX] listener v0.2.0 running` and the BriX panel docks on the right.
+5. Click **Install 3ds Max Listener** and restart 3ds Max. The MAXScript Listener prints `[BriX] listener v0.3.0 running` and the BriX panel docks on the right.
 
 > [!NOTE]
 > GitHub's automatic "Source code" archives are not installable add-ons. Use the release zip.
@@ -61,17 +61,18 @@ Both panels show whether the other app is running and warn when the BriX version
 
 Textures are read from the material's Image Texture nodes, node groups included. Suffixes are case-insensitive.
 
-| Slot | Suffixes |
-|---|---|
-| Base Color (sRGB) | `_bc`, `_basecolor`, `_base_color`, `_albedo`, `_alb`, `_diffuse`, `_diff`, `_dif`, `_col`, `_color`, `_colour`, `_d` |
-| AO | `_ao`, `_occlusion`, `_ambientocclusion`, `_occ` |
-| Normal (OpenGL, Flip Green on) | `_nrm`, `_normal`, `_norm`, `_nor`, `_nml`, `_nm`, `_normalgl`, `_n` |
-| Normal (DirectX, Flip Green off) | `_normaldx`, `_normal_dx`, `_nrmdx`, `_ndx` |
-| Metalness | `_metallic`, `_metalness`, `_metal`, `_met`, `_mtl`, `_m` |
-| Roughness | `_roughness`, `_rough`, `_rgh`, `_r` |
-| Glossiness (inverted, only without a roughness map) | `_glossiness`, `_gloss`, `_gls`, `_smoothness`, `_smooth` |
-| Emission | `_emissive`, `_emission`, `_emit`, `_glow` |
-| Opacity | `_opacity`, `_alpha`, `_transparency`, `_opac` |
+| Slot | Suffixes | Single letter (last part only) |
+|---|---|---|
+| Base Color (sRGB) | `_bc`, `_basecolor`, `_base_color`, `_albedo`, `_alb`, `_diffuse`, `_diff`, `_dif`, `_col`, `_color`, `_colour` | `_d` |
+| AO | `_ao`, `_occlusion`, `_ambientocclusion`, `_occ` | |
+| Normal (OpenGL, Flip Green on) | `_nrm`, `_normal`, `_norm`, `_nor`, `_nml`, `_nm`, `_normalgl` | `_n` |
+| Normal (DirectX, Flip Green off) | `_normaldx`, `_normal_dx`, `_nrmdx`, `_ndx` | |
+| Metalness | `_metallic`, `_metalness`, `_metal`, `_met`, `_mtl` | `_m` |
+| Roughness | `_roughness`, `_rough`, `_rgh` | `_r` |
+| Glossiness (inverted, only without a roughness map) | `_glossiness`, `_gloss`, `_gls`, `_smoothness`, `_smooth` | |
+| Emission (sRGB) | `_emissive`, `_emission`, `_emit`, `_em`, `_glow` | |
+| Opacity | `_opacity`, `_alpha`, `_transparency`, `_opac` | `_a` |
+| Height | `_height`, `_disp`, `_displacement` | |
 
 | Packed suffix | Red | Green | Blue | Alpha |
 |---|---|---|---|---|
@@ -80,8 +81,12 @@ Textures are read from the material's Image Texture nodes, node groups included.
 | `_rma` | Roughness | Metalness | AO | |
 | `_maskmap` (Unity HDRP) | Metalness | AO | | Smoothness |
 | `_mg` | Metalness (RGB) | | | Glossiness |
+| `_sg`, `_specgloss` | Specular colour (RGB, sRGB) | | | Glossiness |
 
-- Single letters (`_D`, `_N`, `_M`, `_R`) only count as the last part of the name, and the first part never counts, so `metal_plate.png` isn't taken for a metalness map.
+- Single letters (`_D`, `_N`, `_M`, `_R`, `_A`) only count as the last part of the name, and the first part of a name never counts, so `metal_plate.png` isn't taken for a metalness map and `alpha_bc.png` stays a base colour.
+- A material with a `_sg` map becomes a **PBR Material (Spec/Gloss)** in Max instead of Metal/Rough: base colour, specular colour from the RGB and glossiness from the alpha. Sent back to Blender, the specular colour drives Principled's Specular Tint (scaled so the reflectance matches) and the glossiness is inverted into roughness.
+- Height maps go into the Max displacement slot with the slot off and the amount at 0, so they're kept with the material without changing the look. In Blender they're kept unconnected.
+- With a base colour map, the Max material's base colour is set to white, since Max multiplies the two and Blender ignores the colour once a map is connected.
 - Packed maps are split with Color Correction maps, which every renderer supports. A single map always wins over a packed one.
 - Missing maps are looked up next to the found ones: with only `rock_bc.png` connected, `rock_mg.tga` or `rock_Normal.png` in the same folder is picked up too.
 - Packed images and images that were never saved are written out next to the job.

@@ -1,6 +1,6 @@
 # BriX (Blender to 3ds Max Bridge) - 3ds Max side
 # Author: Tom Berczeller
-# Version: 0.2.0
+# Version: 0.3.0
 #
 # Listens for jobs written by the Blender add-on, merges the FBX into the
 # current scene and rebuilds materials as Multi/Sub-Object + PBR sub-materials.
@@ -21,8 +21,8 @@ try:
 except ImportError:  # older Max
     from PySide2.QtCore import QTimer
 
-VERSION = "0.2.0"
-JOB_VERSION = 2  # newest job format this listener understands
+VERSION = "0.3.0"
+JOB_VERSION = 3  # newest job format this listener understands
 JOB_DIR = os.path.join(tempfile.gettempdir(), "BriX")
 POLL_MS = 1000
 APPDATA_ID = 0x42726958  # "BriX": per-node AppData slot holding the Blender object name
@@ -521,7 +521,14 @@ class MaterialBuilder(object):
             self._empty = self.existing.get("Empty Slot") or self._new_mat("Empty Slot")
         return self._empty
 
-    def _new_mat(self, name):
+    def _new_mat(self, name, spec_gloss=False):
+        if spec_gloss:
+            try:
+                m = rt.PBRSpecGloss()
+                m.name = name
+                return m
+            except Exception:
+                _log("PBR Material (Spec/Gloss) not available, '%s' uses Metal/Rough" % name)
         try:
             m = rt.PBRMetalRough()
         except Exception:
@@ -540,7 +547,7 @@ class MaterialBuilder(object):
             self.reused.add(name)
             return self.existing[name]
         info = self.infos.get(name, {"name": name, "textures": {}})
-        m = self._new_mat(name)
+        m = self._new_mat(name, spec_gloss="specular" in (info.get("channels") or {}))
         self._fill(m, info)
         self.cache[name] = m
         return m
@@ -568,9 +575,15 @@ class MaterialBuilder(object):
 
         bc = info.get("base_color", [0.8, 0.8, 0.8, 1.0])
         col = rt.Color(*[_lin_to_srgb(c) * 255.0 for c in bc[:3]])
+        if "bc" in tx:
+            # the PBR materials multiply the map by this colour; in Blender a connected map replaces it
+            col = rt.Color(255, 255, 255)
         _set(m, ["baseColor", "base_color", "basecolor"], col)
         _set(m, ["metalness"], float(info.get("metallic", 0.0)))
         _set(m, ["roughness"], float(info.get("roughness", 0.5)))
+        spec_gloss = _has(m, "specular_map")
+        if spec_gloss:
+            _set(m, ["glossiness"], 1.0 - float(info.get("roughness", 0.5)))
 
         if "bc" in tx:
             put(["base_color_map", "basecolor_map"], _bitmap(tx["bc"], False, name=nm + "_bc"), "base_color_map")
@@ -590,13 +603,23 @@ class MaterialBuilder(object):
         if "metal" in ch:
             path, c = ch["metal"]
             put(["metalness_map"], self._channel(path, c, nm + "_metal"), "metalness_map")
+        if "specular" in ch and spec_gloss:
+            path, c = ch["specular"]
+            spec = _bitmap(path, False, name=nm + "_spec") if c == "RGB" else self._channel(path, c, nm + "_spec")
+            put(["specular_map"], spec, "specular_map")
         if "rough" in ch or "gloss" in ch:
             gloss = "rough" not in ch
             path, c = ch["gloss" if gloss else "rough"]
-            put(["roughness_map"], self._channel(path, c, nm + ("_gloss" if gloss else "_rough")), "roughness_map")
-            if gloss and not (_set(m, ["useGlossiness"], 1)  # PBR material: 1 = glossiness, 2 = roughness
-                              or _set(m, ["roughness_inv"], True)):  # Physical Material
-                missing.append("glossiness toggle")
+            tex = self._channel(path, c, nm + ("_gloss" if gloss else "_rough"))
+            if spec_gloss:
+                put(["glossiness_map"], tex, "glossiness_map")
+                # PBR materials: 1 = the map is glossiness, 2 = it is roughness
+                if not _set(m, ["useGlossiness"], 1 if gloss else 2):
+                    missing.append("glossiness toggle")
+            else:
+                put(["roughness_map"], tex, "roughness_map")
+                if gloss and not (_set(m, ["useGlossiness"], 1) or _set(m, ["roughness_inv"], True)):
+                    missing.append("glossiness toggle")
         if "ao" in ch:
             path, c = ch["ao"]
             put(["ao_map", "ambient_occlusion_map"], self._channel(path, c, nm + "_ao"), "ao_map")
@@ -607,6 +630,13 @@ class MaterialBuilder(object):
             _set(m, ["emission"], 1.0)
         if "opacity" in tx:
             put(["opacity_map", "cutout_map"], self._channel(tx["opacity"], "RGB", nm + "_opacity"), "opacity_map")
+        if "height" in tx:
+            # kept in the material for reference, at zero strength so the look doesn't change
+            if _set(m, ["displacement_map"], self._channel(tx["height"], "RGB", nm + "_height")):
+                _set(m, ["displacement_amt", "displacement_map_amt"], 0.0)
+                _set(m, ["displacement_map_on"], False)
+            else:
+                missing.append("displacement_map")
 
         if missing:
             _log("material '%s': could not set %s. Available properties: %s"

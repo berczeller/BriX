@@ -15,6 +15,7 @@ ALIASES = {
     "nrm":     ["nrm", "normal", "norm", "nor", "nml", "nm", "normalgl", "normal_gl", "nrm_gl"],
     "nrm_dx":  ["normaldx", "normal_dx", "nrmdx", "nrm_dx", "ndx"],
     "mg":      ["mg"],
+    "sg":      ["sg", "specgloss", "spec_gloss"],
     "metal":   ["metallic", "metalness", "metal", "met", "mtl"],
     "rough":   ["roughness", "rough", "rgh"],
     "gloss":   ["glossiness", "gloss", "gls", "smoothness", "smooth"],
@@ -22,16 +23,18 @@ ALIASES = {
     "mra":     ["mra"],
     "rma":     ["rma"],
     "mask":    ["maskmap", "mask_map"],
-    "emit":    ["emissive", "emission", "emit", "glow"],
+    "emit":    ["emissive", "emission", "emit", "em", "glow"],
     "opacity": ["opacity", "alpha", "transparency", "opac"],
+    "height":  ["height", "disp", "displacement"],
 }
 
 # one-letter suffixes (Unreal style, T_Rock_N) only count as the last part of the name
-LETTERS = {"d": "bc", "n": "nrm", "m": "metal", "r": "rough"}
+LETTERS = {"d": "bc", "n": "nrm", "m": "metal", "r": "rough", "a": "opacity"}
 
 # packed maps: which image channel holds which value ("A" = alpha)
 PACKED = {
     "mg":   {"metal": "RGB", "gloss": "A"},
+    "sg":   {"specular": "RGB", "gloss": "A"},  # specular/glossiness workflow, RGB is sRGB colour
     "orm":  {"ao": "R", "rough": "G", "metal": "B"},
     "mra":  {"metal": "R", "rough": "G", "ao": "B"},
     "rma":  {"rough": "R", "metal": "G", "ao": "B"},
@@ -97,7 +100,7 @@ def find_siblings(path, found):
 
 def resolve(textures):
     """Pick one source per material value from the maps found.
-    Returns {value: (path, channel)} for 'metal', 'rough', 'gloss' and 'ao'.
+    Returns {value: (path, channel)} for 'metal', 'rough', 'gloss', 'ao' and 'specular'.
     Single maps win over packed ones; a roughness map wins over a glossiness one."""
     out = {}
     for value, kind in (("metal", "metal"), ("rough", "rough"), ("ao", "ao")):
@@ -105,7 +108,7 @@ def resolve(textures):
             out[value] = (textures[kind], "RGB")
     if "rough" not in out and "gloss" in textures:
         out["gloss"] = (textures["gloss"], "RGB")
-    for kind in ("orm", "mra", "rma", "mg", "mask"):
+    for kind in ("orm", "mra", "rma", "mg", "sg", "mask"):
         if kind not in textures:
             continue
         for value, channel in PACKED[kind].items():

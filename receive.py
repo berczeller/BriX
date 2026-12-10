@@ -173,6 +173,9 @@ class _Graph:
 
     def channel(self, path, channel, label):
         """Socket giving one channel of an image as a value."""
+        if channel == "A" and (path, False) in self.images:
+            # alpha is never colour managed: reuse the colour node of a packed _sg map
+            return self.images[(path, False)].outputs["Alpha"]
         img = self.image(path, True, label)
         if channel == "A":
             return img.outputs["Alpha"]
@@ -210,6 +213,23 @@ def build_material(name, info):
 
     if "bc" in tx:
         g.link(g.image(tx["bc"], False, "Base Color").outputs["Color"], b.inputs["Base Color"])
+    # specular/glossiness workflow: Principled's dielectric reflectance is 0.04 x Specular Tint
+    # (IOR 1.5, IOR Level 0.5), so a tint of specular / 0.04 gives the same reflectance as Max
+    spec = info.get("specular")
+    if "specular" in ch or spec is not None:
+        b.inputs["Metallic"].default_value = 0.0
+        tint = b.inputs["Specular Tint"]
+        if "specular" in ch:
+            path, c = ch["specular"]
+            src = (g.image(path, False, "Specular").outputs["Color"] if c == "RGB"
+                   else g.channel(path, c, "Specular"))
+            scale = g.node("ShaderNodeVectorMath", -200, "Specular to Tint")
+            scale.operation = 'SCALE'
+            scale.inputs["Scale"].default_value = 25.0
+            g.link(src, scale.inputs[0])
+            g.link(scale.outputs[0], tint)
+        else:
+            tint.default_value = [min(v / 0.04, 25.0) for v in spec[:3]] + [1.0]
     if "metal" in ch:
         g.link(g.channel(*ch["metal"], "Metallic"), b.inputs["Metallic"])
     if "rough" in ch:
@@ -251,6 +271,8 @@ def build_material(name, info):
         b.inputs["Emission Strength"].default_value = 1.0
     if "opacity" in tx:
         g.link(g.channel(tx["opacity"], "RGB", "Opacity"), b.inputs["Alpha"])
+    if "height" in tx:
+        g.channel(tx["height"], "RGB", "Height")  # kept unconnected, like the zero-strength Max slot
     mat.diffuse_color = info.get("base_color", [0.8, 0.8, 0.8, 1.0])
     mat[TAG] = info.get("name", name)
     return mat
