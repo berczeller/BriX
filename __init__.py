@@ -1,6 +1,6 @@
 # BriX (Blender to 3ds Max Bridge)
 # Author: Tom Berczeller
-# Version: 0.2.0
+# Version: 0.3.0
 
 import atexit
 import glob

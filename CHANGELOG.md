@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- Specular/glossiness maps (`_sg`, `_specgloss`): RGB specular colour and glossiness in the alpha. They build a PBR Material (Spec/Gloss) in Max, and Spec/Gloss materials from Max come back to Blender with the same reflectance.
+- More suffixes: `_em` for emission, `_a` for opacity (as the last part of the name only), and `_height`, `_disp` and `_displacement` for height maps, kept in the Max displacement slot at zero strength.
+
+### Fixed
+- The active colour attribute is now the first one in the FBX, so Max reads it as vertex colour channel 0 when a mesh has several.
+- The base colour of a Max PBR material is white when a base colour map is connected. Max multiplies the two, so the Blender value tinted the texture.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
