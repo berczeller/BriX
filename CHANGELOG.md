@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- Choose a receiving session, view transfer reports and send only changed object trees.
+- Preserve compatible instances and choose how to reuse or rebuild materials.
+- Store textures in a persistent cache, the project folder or a custom folder.
+
+### Changed
+- BriX stores source IDs for replacement. Update both sides and reinstall the Max listener. Older name-tagged copies stay in place.
+- Blender compares split normals in batches. Max caches layer and material lookups during each transfer.
+
+### Fixed
+- A failed FBX import leaves previous objects in place. Layer names can no longer match unrelated meshes.
+- Temporary file cleanup leaves texture folders alone. Blender keeps separate image settings for colour and data maps.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

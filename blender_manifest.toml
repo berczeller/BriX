@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "brix"
-version = "0.3.0"
+version = "0.4.0"
 name = "BriX"
 tagline = "Blender to 3ds Max bridge with automatic PBR materials"
 maintainer = "Tom Berczeller"
@@ -18,7 +18,7 @@ platforms = ["windows-x64"]
 tags = ["Import-Export"]
 
 [permissions]
-files = "Writes FBX/job files to temp and installs the 3ds Max listener"
+files = "Writes transfers, persistent textures and the Max listener"
 
 [build]
-paths_exclude_pattern = ["__pycache__/", ".*", "*.zip", "/release/"]
+paths_exclude_pattern = ["__pycache__/", ".*", "*.zip", "/release/", "/tests/"]

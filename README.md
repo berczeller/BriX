@@ -1,6 +1,6 @@
 # BriX
 
-![Blender](https://img.shields.io/badge/Blender-5.2%2B-7fd3ff?style=flat-square) ![3ds Max](https://img.shields.io/badge/3ds%20Max-2027-ff8fa3?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-x64-1a9fff?style=flat-square) ![Python](https://img.shields.io/badge/Python-3-c4a7ff?style=flat-square) ![Version](https://img.shields.io/badge/version-0.3.0-ffc36b?style=flat-square) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-6fd6a0?style=flat-square)
+![Blender](https://img.shields.io/badge/Blender-5.2%2B-7fd3ff?style=flat-square) ![3ds Max](https://img.shields.io/badge/3ds%20Max-2027-ff8fa3?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-x64-1a9fff?style=flat-square) ![Python](https://img.shields.io/badge/Python-3-c4a7ff?style=flat-square) ![Version](https://img.shields.io/badge/version-0.4.0-ffc36b?style=flat-square) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-6fd6a0?style=flat-square)
 
 ---
 
@@ -16,7 +16,7 @@ Every FBX trip from Blender to 3ds Max ended with me fixing pivots and smoothing
 - Rotation and scale are baked into the mesh, pivots stay in place and 1 m stays 1 m whatever the system units are.
 - Empties become Dummy helpers with their full transform and a box sized to the empty's display size.
 - Parenting is rebuilt in every direction: meshes under empties, empties under meshes, empties under empties.
-- Collection instances and Geometry Nodes instances come in as real objects, parented to the object that instances them.
+- Realize all instances, preserve compatible instances or share identical meshes. Different baked rotations and scales can require separate meshes.
 - Collections become nested Max layers, Dummy helpers or both, and Max layers become collections, empties or both.
 - Sharp edges, flat faces and custom normal splits become smoothing groups, with optional explicit normals.
 - Weighted normals become each app's own Weighted Normals modifier (**From Modifier**, **All Meshes** or **Off**), with the Blender mode and smoothing groups respected, so the mesh under it stays editable.
@@ -26,9 +26,13 @@ Every FBX trip from Blender to 3ds Max ended with me fixing pivots and smoothing
 - One Multi/Sub-Object per object, with material IDs in Blender slot order and one shared Max material per Blender material.
 - PBR Material (Metal/Rough) sub-materials with textures picked up by file name suffix, packed maps included.
 - Max PBR Material, Physical Material and Standard are rebuilt in Blender as Principled BSDF.
-- Materials that already exist in the receiving scene are reused by name in both directions, including ones from earlier sends.
-- Re-sending replaces the previous copies instead of duplicating them.
-- Neither scene is modified by sending.
+- Reuse materials by name or source ID, rebuild them for the objects you send, or always create new materials.
+
+### Transfers
+
+- Choose a running destination and open the transfer report to check timings, counts and warnings.
+- Send changes only after a successful transfer. BriX keeps parent trees together.
+- Replace previous sends by source ID after the new objects pass validation. Sending adds ID metadata to the source scene.
 
 ## Requirements
 
@@ -38,11 +42,11 @@ Every FBX trip from Blender to 3ds Max ended with me fixing pivots and smoothing
 
 ## Install
 
-1. Download `BriX-0.3.0.zip` from the Releases page.
+1. Download `BriX-0.4.0.zip` from the Releases page.
 2. In Blender, go to **Edit > Preferences > Get Extensions**, open the dropdown at the top right, pick **Install from Disk...** and select the zip.
 3. In **Edit > Preferences > Add-ons > BriX**, set **3ds Max executable** if your `3dsmax.exe` isn't at `C:\Program Files\Autodesk\3ds Max 2027\3dsmax.exe`.
 4. Leave **Max user scripts folder** empty unless the label says "not found" or your Max uses a language folder other than `ENU`. Then point it at your `scripts` folder.
-5. Click **Install 3ds Max Listener** and restart 3ds Max. The MAXScript Listener prints `[BriX] listener v0.3.0 running` and the BriX panel docks on the right.
+5. Click **Install 3ds Max Listener** and restart 3ds Max. The MAXScript Listener prints `[BriX] listener v0.4.0 running` and the BriX panel docks on the right.
 
 > [!NOTE]
 > GitHub's automatic "Source code" archives are not installable add-ons. Use the release zip.
@@ -55,7 +59,9 @@ The listener goes into `scripts\BriX` and `scripts\startup`. Click **Install 3ds
 2. Pick **Visible Objects** or **Selected Objects** and click **Send to 3ds Max**.
 3. To go back, use the BriX panel in Max. Blender receives by default; turn it off with **Receive from 3ds Max** in the add-on preferences.
 
-Both panels show whether the other app is running and warn when the BriX versions on the two sides don't match.
+Choose a destination if several sessions are open. **Send changes only** requires **Replace previous sends** and compares against successful transfers in this session. Turn it off for a full refresh after editing the destination. Deleting an object at the source leaves its copy in the destination.
+
+Update both sides together. The first transfer from 0.4.0 leaves older name-tagged copies untouched. Save the source file to keep its IDs. Moving or renaming the source file starts a separate transfer history.
 
 ## Texture names
 
@@ -89,7 +95,7 @@ Textures are read from the material's Image Texture nodes, node groups included.
 - With a base colour map, the Max material's base colour is set to white, since Max multiplies the two and Blender ignores the colour once a map is connected.
 - Packed maps are split with Color Correction maps, which every renderer supports. A single map always wins over a packed one.
 - Missing maps are looked up next to the found ones: with only `rock_bc.png` connected, `rock_mg.tga` or `rock_Normal.png` in the same folder is picked up too.
-- Packed images and images that were never saved are written out next to the job.
+- Packed, generated and painted images go to `%LOCALAPPDATA%\BriX\Assets`, the project folder or a custom folder. Enable **Collect external textures** to copy linked files too. Keep these files while your scenes use them.
 - Materials without textures keep their Principled base color, metallic and roughness values.
 - From Max, maps split through Color Correction or OSL channel outputs are read back as the right image channel, and AO maps are kept in the Blender material unconnected, since Principled has no AO input.
 - Standard materials in Max with only a diffuse map pick up the other maps next to it by suffix.
@@ -102,7 +108,7 @@ Textures are read from the material's Image Texture nodes, node groups included.
 - Mesh pivots keep their position but are world-aligned, because rotation is baked into the mesh. Empties keep their full rotation.
 - Smoothing groups can't hold smooth custom normals. **Keep custom normals (explicit)** brings them in exactly, but explicit normals in Max break as soon as you edit the topology.
 - Objects in Blender's root collection go to the current Max layer, and Max's default layer `0` goes to the active collection.
-- Material names must match exactly, case included. Turn off **Reuse materials by name** when you changed a material in the source app and want it rebuilt.
+- Name matching is case-sensitive. Choose **Rebuild sent materials** to pick up source edits while leaving other material users alone.
 - If Max is busy for a long time (rendering, for example), the listener heartbeat goes stale and Blender launches a new Max. Wait for Max to be idle, or tick **Open in new 3ds Max**.
 - If a PBR property name differs in your Max build, BriX logs which slot it couldn't set, along with the material's property list.
 
