@@ -5,7 +5,8 @@
 
 import json
 import os
-import shutil
+import hashlib
+from .max import brix_bridge as bridge
 import tempfile
 import time
 import tomllib
@@ -20,7 +21,7 @@ from . import textures
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "blender_manifest.toml"), "rb") as _fh:
     ADDON_VERSION = tomllib.load(_fh)["version"]
 
-JOB_VERSION = 3
+JOB_VERSION = bridge.PROTOCOL
 GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 TEMP_PREFIX = "BRIX_"
 HEARTBEAT_MAX_AGE = 10.0  # seconds; a Max listener older than this is considered gone
@@ -60,19 +61,7 @@ def running_listener():
 
 
 def cleanup_old_jobs(max_age_hours=24):
-    d = job_dir()
-    now = time.time()
-    for f in os.listdir(d):
-        p = os.path.join(d, f)
-        try:
-            if now - os.path.getmtime(p) <= max_age_hours * 3600:
-                continue
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)  # <job>_tex folders
-            else:
-                os.remove(p)  # also heartbeats left behind by a Max that crashed
-        except OSError:
-            pass
+    bridge.cleanup(max_age_hours)
 
 
 # --------------------------------------------------------------------------- #
@@ -106,7 +95,7 @@ def _image_path(img, out_dir, log, written):
     if img.name_full in written:
         return written[img.name_full]
     stem = bpy.path.clean_name(os.path.splitext(img.name)[0]) or "image"
-    if img.packed_file is not None:
+    if img.packed_file is not None and not img.is_dirty:
         ext = os.path.splitext(img.filepath or img.name)[1] or ".png"
         dst = _unique_path(out_dir, stem, ext)
         try:
@@ -120,7 +109,7 @@ def _image_path(img, out_dir, log, written):
 
     if img.source in {'FILE', 'TILED', 'SEQUENCE'} and img.filepath:
         p = os.path.normpath(bpy.path.abspath(img.filepath, library=img.library))
-        if os.path.isfile(p):
+        if os.path.isfile(p) and not img.is_dirty:
             return p
         if img.source != 'FILE' or not img.has_data:
             log.append(f"Texture not found on disk: {p}")
@@ -129,8 +118,14 @@ def _image_path(img, out_dir, log, written):
     if img.source in {'FILE', 'GENERATED'} and img.has_data:
         # generated, painted or moved image: save a copy so the original keeps its state
         dst = _unique_path(out_dir, stem, ".png")
-        tmp = img.copy()
+        tmp = bpy.data.images.new("BRIX_pixels", *img.size, alpha=True, float_buffer=img.is_float)
         try:
+            pixels = np.empty(len(img.pixels), dtype=np.float32)
+            img.pixels.foreach_get(pixels)
+            # Changing the colour space resets the generated image buffer.
+            tmp.colorspace_settings.name = img.colorspace_settings.name
+            tmp.pixels.foreach_set(pixels)
+            tmp.update()
             tmp.filepath_raw = dst
             tmp.file_format = 'PNG'
             tmp.save()
@@ -147,7 +142,7 @@ def _image_path(img, out_dir, log, written):
     return None
 
 
-def material_info(mat, out_dir, log, written):
+def material_info(mat, out_dir, log, written, assets, collect):
     info = {"name": mat.name, "base_color": [0.8, 0.8, 0.8, 1.0],
             "metallic": 0.0, "roughness": 0.5, "textures": {}}
     tree = mat.node_tree
@@ -160,6 +155,9 @@ def material_info(mat, out_dir, log, written):
                 break
         for img in _image_nodes(tree):
             p = _image_path(img, out_dir, log, written)
+            if p and os.path.dirname(p) == out_dir:
+                p = bridge.store_asset(p, assets)
+                written[img.name_full] = p
             kind = textures.classify(p) if p else None
             if kind and kind not in info["textures"]:
                 info["textures"][kind] = p
@@ -167,6 +165,8 @@ def material_info(mat, out_dir, log, written):
         info["base_color"] = list(mat.diffuse_color)
     for p in list(info["textures"].values()):
         textures.find_siblings(p, info["textures"])
+    if collect:
+        info["textures"] = {k: bridge.store_asset(v, assets) for k, v in info["textures"].items()}
     info["channels"] = textures.resolve(info["textures"])
     return info
 
@@ -189,33 +189,39 @@ def _mark_split_edges_sharp(mesh, normals):
     ne = len(mesh.edges)
     if nl == 0 or ne == 0:
         return 0
-    lv = np.empty(nl, dtype=np.int64); mesh.loops.foreach_get("vertex_index", lv)
-    le = np.empty(nl, dtype=np.int64); mesh.loops.foreach_get("edge_index", le)
-    ps = np.empty(len(mesh.polygons), dtype=np.int64); mesh.polygons.foreach_get("loop_start", ps)
-    pt = np.empty(len(mesh.polygons), dtype=np.int64); mesh.polygons.foreach_get("loop_total", pt)
+    def indices(items, attr):
+        buf = np.empty(len(items), dtype=np.int32)
+        items.foreach_get(attr, buf)
+        return buf
 
-    # next loop inside the same polygon
-    nxt = np.arange(nl) + 1
-    last = ps + pt - 1
-    nxt[last] = ps
-
-    # each loop gives its edge two (vertex, normal) samples: start and end
-    e = np.concatenate([le, le])
-    v = np.concatenate([lv, lv[nxt]])
-    n = np.concatenate([normals, normals[nxt]])
-    key = e * (int(lv.max()) + 1) + v
+    lv = indices(mesh.loops, "vertex_index")
+    le = indices(mesh.loops, "edge_index")
+    starts = indices(mesh.polygons, "loop_start")
+    nxt = np.arange(1, nl + 1, dtype=np.int32)
+    nxt[starts - 1] = np.roll(starts, 1)
+    # Pack each endpoint into one key. Fetch normals only for adjacent matches.
+    stride = int(lv.max()) + 1
+    key = np.empty(2 * nl, dtype=np.int64)
+    np.multiply(le, stride, out=key[:nl], dtype=np.int64)
+    key[nl:] = key[:nl] + lv[nxt]
+    key[:nl] += lv
+    del lv, le, starts
     order = np.argsort(key, kind="stable")
-    key, e, n = key[order], e[order], n[order]
-    same = key[1:] == key[:-1]
-    dots = np.einsum("ij,ij->i", n[1:], n[:-1])
-    split = same & (dots < SPLIT_DOT)
-
+    sorted_keys = key[order]
+    del key
     sharp = np.zeros(ne, dtype=bool)
     attr = mesh.attributes.get("sharp_edge")
     if attr is not None and attr.domain == 'EDGE':
         attr.data.foreach_get("value", sharp)
     before = int(sharp.sum())
-    sharp[e[1:][split]] = True
+    for i in range(1, len(order), 262144):
+        end = min(i + 262144, len(order))
+        hits = np.flatnonzero(sorted_keys[i:end] == sorted_keys[i-1:end-1]) + i
+        def samples(idx):
+            pos = order[idx]
+            return normals[np.where(pos < nl, pos, nxt[pos % nl])]
+        dots = np.einsum("ij,ij->i", samples(hits), samples(hits - 1))
+        sharp[sorted_keys[hits[dots < SPLIT_DOT]] // stride] = True
     if attr is None:
         attr = mesh.attributes.new("sharp_edge", 'BOOLEAN', 'EDGE')
     attr.data.foreach_set("value", sharp)
@@ -268,23 +274,25 @@ def _bake_mesh(mesh, mw, label, keep_explicit, log):
     added = _mark_split_edges_sharp(mesh, normals)
 
     # normals into the new (rotation/scale baked) space
-    nmat = np.array(rs.inverted_safe().transposed(), dtype=np.float64)
-    wn = normals.astype(np.float64) @ nmat.T
-    ln = np.linalg.norm(wn, axis=1, keepdims=True)
-    ln[ln == 0] = 1.0
-    wn = (wn / ln).astype(np.float32)
+    if keep_explicit:
+        nmat = np.array(rs.inverted_safe().transposed(), dtype=np.float64)
+        wn = normals.astype(np.float64) @ nmat.T
+        ln = np.linalg.norm(wn, axis=1, keepdims=True)
+        ln[ln == 0] = 1.0
+        wn = (wn / ln).astype(np.float32)
 
-    keys_before = _loop_keys(mesh) if rs.determinant() < 0 else None
+        keys_before = _loop_keys(mesh) if rs.determinant() < 0 else None
 
     mesh.transform(rs.to_4x4())
     if rs.determinant() < 0:
         # mirrored object: fix the winding, then re-map the per-corner normals
         mesh.flip_normals()
-        keys_after = _loop_keys(mesh)
-        src = np.argsort(keys_before, kind="stable")
-        pos = np.searchsorted(keys_before[src], keys_after)
-        pos = np.clip(pos, 0, len(src) - 1)
-        wn = wn[src[pos]]
+        if keep_explicit:
+            keys_after = _loop_keys(mesh)
+            src = np.argsort(keys_before, kind="stable")
+            pos = np.searchsorted(keys_before[src], keys_after)
+            pos = np.clip(pos, 0, len(src) - 1)
+            wn = wn[src[pos]]
         log.append(f"'{label}': negative scale, winding flipped")
 
     _clear_custom_normals(mesh)
@@ -368,8 +376,41 @@ def _helper_info(mw, size, unit, display='CUBE'):
     return {"display": display, "size": size, "matrix": rows}
 
 
-def export_job(context, settings):
+def identity(block):
+    if block.library:
+        return bridge.digest([block.library.filepath, block.name_full])
+    if not block.get("brix_uid"):
+        block["brix_uid"] = uuid.uuid4().hex
+    return block["brix_uid"]
+
+
+def fingerprint(mesh, from_instance=False):
+    h = hashlib.sha256()
+    for items, attr, shape, dtype in [
+            (mesh.vertices, "co", 3, np.float32), (mesh.loops, "vertex_index", 1, np.int32),
+            (mesh.polygons, "loop_total", 1, np.int32), (mesh.polygons, "material_index", 1, np.int32),
+            (mesh.polygons, "use_smooth", 1, bool), (mesh.edges, "use_edge_sharp", 1, bool),
+            (mesh.corner_normals, "vector", 3, np.float32)]:
+        buf = np.empty(len(items) * shape, dtype=dtype)
+        items.foreach_get(attr, buf)
+        if from_instance and attr == "co":
+            np.round(buf, 7, out=buf)
+            buf[buf == 0] = 0
+        h.update(buf)
+    for layer in [*mesh.uv_layers, *mesh.color_attributes]:
+        uv = isinstance(layer, bpy.types.MeshUVLoopLayer)
+        if not from_instance or not uv:
+            h.update(layer.name.encode())
+        buf = np.empty(len(layer.data) * (2 if uv else 4), dtype=np.float32)
+        layer.data.foreach_get("uv" if uv else "color", buf)
+        h.update(buf)
+    h.update(str(mesh.color_attributes.active_color_index).encode())
+    return h.hexdigest()
+
+
+def export_job(context, settings, target=None, progress=None):
     """Export the scene and write a job file. Returns (job dict, report dict)."""
+    start = time.perf_counter()
     log = []
     scope = getattr(settings, "scope", 'VISIBLE')
     keep_explicit = bool(getattr(settings, "keep_explicit_normals", False))
@@ -389,8 +430,26 @@ def export_job(context, settings):
     short = job_id[-6:]
     out_dir = job_dir()
     fbx_path = os.path.join(out_dir, job_id + ".fbx")
-    tex_dir = os.path.join(out_dir, job_id + "_tex")
-    os.makedirs(tex_dir, exist_ok=True)
+    assets = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "BriX", "Assets")
+    if settings.storage == 'CUSTOM':
+        if not settings.asset_folder:
+            raise RuntimeError("Choose a texture folder")
+        assets = bpy.path.abspath(settings.asset_folder)
+    elif settings.storage == 'PROJECT':
+        if not bpy.data.filepath:
+            raise RuntimeError("Save the blend file first")
+        assets = bpy.path.abspath("//BriX_Assets")
+    seen = set()
+    for block in [*bpy.data.objects, *bpy.data.materials, *bpy.data.scenes, *bpy.data.meshes]:
+        uid = block.get("brix_uid")
+        if uid and uid in seen and not block.library:
+            block["brix_uid"] = uuid.uuid4().hex
+        seen.add(uid)
+    source = bridge.digest([bpy.data.filepath or bridge.SESSION, identity(context.scene)])
+    for ob in sources:
+        identity(ob)
+    staging = tempfile.TemporaryDirectory()
+    tex_dir = staging.name
 
     depsgraph = context.evaluated_depsgraph_get()
     src_scene = context.scene
@@ -413,7 +472,7 @@ def export_job(context, settings):
     used = set()
     counter = {"mat": 0, "obj": 0, "sharp": 0}
 
-    def add_mesh(name, ob_eval, mw, parent, coll, weighted, geometry_instance=False):
+    def add_mesh(name, ob_eval, mw, parent, coll, weighted, uid, geometry_instance=False):
         res = build_export_mesh(ob_eval, mw, name, keep_explicit and not weighted, log, depsgraph,
                                 geometry_instance)
         if res is None:
@@ -436,7 +495,8 @@ def export_job(context, settings):
             mesh.materials.append(tm)
             real = slot.material if slot is not None else None
             if real is not None and real.name not in mat_infos:
-                mat_infos[real.name] = material_info(real, tex_dir, log, written_images)
+                mat_infos[real.name] = material_info(real, tex_dir, log, written_images, assets, settings.collect)
+                mat_infos[real.name]["uid"] = bridge.digest([source, identity(real.original)])
             slots.append({"token": token, "material": real.name if real else None})
         # clamp out-of-range face indices to the last slot (Blender does the same when drawing)
         np.clip(mi, 0, len(slots) - 1, out=mi)
@@ -452,22 +512,29 @@ def export_job(context, settings):
         name = _unique_name(name, used)
         parent_of[name] = parent
         objects_out.append({"token": token_name, "name": name, "collection": coll, "slots": slots,
-                            "weighted": weighted})
+                            "weighted": weighted, "uid": bridge.digest([source, "mesh", uid]),
+                            "position": [v * unit for v in loc],
+                            "geometry": fingerprint(mesh) if settings.incremental or settings.instances != 'REALIZE' else "",
+                            "origin": identity(ob_eval.original.data) if ob_eval.original.data else uid.split("/")[0]})
 
     try:
-        for ob in sources:
+        for i, ob in enumerate(sources):
+            if progress:
+                progress(75 * i / len(sources))
             coll = _collection_name(ob, src_scene)
             parent = ob.parent.name if ob.parent else None
             if ob.type == 'EMPTY':
                 info = _empty_info(ob, unit)
-                info.update(name=_unique_name(ob.name, used), collection=coll)
+                info.update(name=_unique_name(ob.name, used), collection=coll, uid=bridge.digest([source, "empty", identity(ob)]))
                 parent_of[info["name"]] = parent
                 empties_out.append(info)
             else:
                 ob_eval = ob.evaluated_get(depsgraph)
                 weighted = _weighted_info(ob, weighted_mode) if ob.type == 'MESH' else None
-                add_mesh(ob.name, ob_eval, ob_eval.matrix_world.copy(), parent, coll, weighted)
+                add_mesh(ob.name, ob_eval, ob_eval.matrix_world.copy(), parent, coll, weighted, identity(ob))
 
+        if progress:
+            progress(75)
         if include_instances:
             instancers = {ob.name: ob for ob in sources}
             for inst in depsgraph.object_instances:
@@ -484,7 +551,8 @@ def export_job(context, settings):
                 coll = _collection_name(owner, src_scene)
                 base = f"{owner.name}_instance" if own_geometry else f"{owner.name}_{iob.original.name}"
                 weighted = None if own_geometry else _weighted_info(iob.original, weighted_mode)
-                add_mesh(base, iob, inst.matrix_world.copy(), owner.name, coll, weighted, own_geometry)
+                add_mesh(base, iob, inst.matrix_world.copy(), owner.name, coll, weighted,
+                         identity(iob.original) + "/" + identity(owner) + "/" + str(tuple(inst.persistent_id)), own_geometry)
 
         for o in objects_out + empties_out:
             p = parent_of.get(o["name"])
@@ -502,7 +570,7 @@ def export_job(context, settings):
             coll_dummy = {c: _unique_name(c, used) for c in layers}
             for c, dname in coll_dummy.items():
                 info = _helper_info(Matrix.Identity(4), unit, unit)
-                info.update(name=dname, collection=c, collection_dummy=True,
+                info.update(name=dname, collection=c, collection_dummy=True, uid=bridge.digest([source, "collection", c]),
                             parent=coll_dummy.get(layers[c]))
                 empties_out.append(info)
             for o in objects_out + empties_out:
@@ -511,9 +579,31 @@ def export_job(context, settings):
         for o in objects_out + empties_out:
             o["layer"] = o["collection"] if use_layers else None
 
-        if objects_out:
+        job = dict(version=JOB_VERSION, addon_version=ADDON_VERSION, id=job_id, source=source,
+                   blend=bpy.data.filepath, keep_explicit_normals=keep_explicit, units=unit,
+                   replace_previous=replace_prev, policy=settings.policy, instances=settings.instances,
+                   objects=objects_out, empties=empties_out, layers=layers if use_layers else {},
+                   materials=mat_infos, log=log)
+        keep = bridge.plan(job, target, settings.incremental)
+        prototypes = {}
+        for ob, entry in zip(temp_objs, objects_out):
+            skip = entry["uid"] not in keep
+            if not skip and settings.instances != "REALIZE":
+                key = bridge.digest([entry["geometry"], entry["weighted"],
+                                     [s["material"] for s in entry["slots"]],
+                                     entry["origin"] if settings.instances == "PRESERVE" else None])
+                if key in prototypes:
+                    entry["prototype"] = prototypes[key]
+                    skip = True
+                else:
+                    prototypes[key] = entry["name"]
+            if skip:
+                temp_coll.objects.unlink(ob)
+        if progress:
+            progress(90)
+        if temp_coll.objects:
             with context.temp_override(scene=temp_scene, view_layer=temp_scene.view_layers[0]):
-                bpy.ops.export_scene.fbx(
+                result = bpy.ops.export_scene.fbx(
                     filepath=fbx_path,
                     use_selection=False,
                     use_visible=False,
@@ -539,9 +629,12 @@ def export_job(context, settings):
                     colors_type='SRGB',
                     prioritize_active_color=True,  # Max uses the first colour attribute: make it the active one
                 )
+            if "FINISHED" not in result or not os.path.isfile(fbx_path):
+                raise RuntimeError("FBX export failed")
         else:
             fbx_path = None
     finally:
+        staging.cleanup()
         for o in temp_objs:
             bpy.data.objects.remove(o, do_unlink=True)
         for m in temp_meshes:
@@ -556,21 +649,8 @@ def export_job(context, settings):
     if not objects_out and not empties_out:
         raise RuntimeError("Nothing to send: the selected objects have no faces")
 
-    job = {
-        "version": JOB_VERSION,
-        "addon_version": ADDON_VERSION,
-        "id": job_id,
-        "fbx": fbx_path,
-        "blend": bpy.data.filepath,
-        "keep_explicit_normals": keep_explicit,
-        "replace_previous": replace_prev,
-        "reuse_materials": bool(getattr(settings, "reuse_materials", True)),
-        "objects": objects_out,
-        "empties": empties_out,
-        "layers": layers if use_layers else {},
-        "materials": mat_infos,
-        "log": log,
-    }
+    job.update(fbx=fbx_path, export_seconds=time.perf_counter() - start)
+    objects_out, empties_out, mat_infos = job["objects"], job["empties"], job["materials"]
     report = {"objects": len(objects_out), "empties": len(empties_out),
               "materials": len(mat_infos), "sharp_added": counter["sharp"],
               "log": log, "fbx": fbx_path}
@@ -578,12 +658,4 @@ def export_job(context, settings):
 
 
 def write_job(job, target):
-    """Write the job atomically. target: 'any' or a launch token."""
-    job["target"] = target
-    d = job_dir()
-    final = os.path.join(d, job["id"] + ".job")
-    tmp = final + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(job, fh, indent=1)
-    os.replace(tmp, final)
-    return final
+    return bridge.publish(job, target, ".job")

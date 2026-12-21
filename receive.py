@@ -13,6 +13,7 @@ import numpy as np
 from mathutils import Matrix
 
 from . import core, textures
+from .max import brix_bridge as bridge
 
 POLL_SECONDS = 1.0
 TAG = "brix_source"  # custom property holding the 3ds Max node name
@@ -31,8 +32,7 @@ def _heartbeat_path():
 def _write_heartbeat():
     p = _heartbeat_path()
     try:
-        with open(p, "w", encoding="utf-8") as fh:
-            json.dump({"version": core.ADDON_VERSION, "time": time.time(), "exe": bpy.app.binary_path}, fh)
+        bridge.heartbeat(p, core.ADDON_VERSION, bpy.data.filepath + " | " + bpy.context.scene.name, exe=bpy.app.binary_path)
         _state["heartbeat"] = p
     except OSError:
         pass
@@ -57,6 +57,12 @@ def _enabled():
 
 def tick():
     """Timer: heartbeat for the Max panel, then at most one job per call."""
+    if bridge._pending:
+        bridge.poll()
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
     if not _enabled():
         remove_heartbeat()
         return POLL_SECONDS
@@ -77,7 +83,7 @@ def tick():
         except (OSError, ValueError):
             continue
         target = job.get("target", "any")
-        if target != "any" and target != token:
+        if not bridge.accepts(target, token):
             continue
         claimed = path + ".claimed_%d" % os.getpid()
         try:
@@ -86,7 +92,7 @@ def tick():
             continue
         _state["busy"] = True
         try:
-            _state["last"] = _run_in_window(job)
+            _state["last"] = bridge.run(job, _run_in_window, claimed)
             _log(_state["last"])
         except Exception as e:
             _state["last"] = f"Import failed: {e}"
@@ -132,9 +138,15 @@ def _run_in_window(job):
 # --------------------------------------------------------------------------- #
 
 def _image(path, non_color):
-    img = bpy.data.images.load(path, check_existing=True)
-    if non_color and img.colorspace_settings.name != 'Non-Color':
-        img.colorspace_settings.name = 'Non-Color'
+    desired = "Non-Color" if non_color else "sRGB"
+    key = os.path.normcase(os.path.realpath(path))
+    for img in bpy.data.images:
+        if img.filepath and img.colorspace_settings.name == desired:
+            if os.path.normcase(os.path.realpath(bpy.path.abspath(img.filepath, library=img.library))) == key:
+                return img
+    img = bpy.data.images.load(path, check_existing=False)
+    if img.colorspace_settings.name != desired:
+        img.colorspace_settings.name = desired
     return img
 
 
@@ -282,16 +294,13 @@ def build_material(name, info):
 # Import
 # --------------------------------------------------------------------------- #
 
-def _remove_previous(names):
-    """Delete objects from earlier sends. Their materials stay: they are matched by name below."""
-    old = [ob for ob in bpy.data.objects if ob.get(TAG) in names]
-    meshes = {ob.data for ob in old if ob.type == 'MESH'}
-    for ob in old:
-        bpy.data.objects.remove(ob, do_unlink=True)
-    for me in meshes:
-        if me.users == 0:
-            bpy.data.meshes.remove(me)
-    return len(old)
+def _discard(objects):
+    meshes = {ob.data for ob in objects if ob.type == "MESH"}
+    if objects:
+        bpy.data.batch_remove(ids=objects)
+    for mesh in meshes:
+        if not mesh.users:
+            bpy.data.meshes.remove(mesh)
 
 
 def _collection(name, parents, root, cache):
@@ -299,7 +308,7 @@ def _collection(name, parents, root, cache):
         return cache[name]
     parent_name = parents.get(name)
     parent = _collection(parent_name, parents, root, cache) if parent_name else root
-    c = bpy.data.collections.get(name)
+    c = parent.children.get(name)
     if c is None or c.library is not None:
         c = bpy.data.collections.new(name)
     if c.name not in parent.children and c != parent:
@@ -367,6 +376,26 @@ def _fix_shading(me, keep_explicit):
 
 
 def process_job(context, job):
+    before = set(bpy.data.objects)
+    selected = list(context.selected_objects)
+    active = context.view_layer.objects.active
+    pools = [bpy.data.collections, bpy.data.meshes, bpy.data.materials, bpy.data.images]
+    original = [set(pool) for pool in pools]
+    try:
+        return _import(context, job, before)
+    except Exception:
+        _discard(list(set(bpy.data.objects) - before))
+        for pool, saved in zip(pools, original):
+            for item in set(pool) - saved:
+                if pool == bpy.data.collections or not item.users:
+                    pool.remove(item)
+        for ob in selected:
+            ob.select_set(True)
+        context.view_layer.objects.active = active
+        raise
+
+
+def _import(context, job, before):
     t0 = time.time()
     if int(job.get("version", 1)) > core.JOB_VERSION:
         raise RuntimeError("this job comes from a newer BriX in 3ds Max (%s). Update the add-on"
@@ -385,13 +414,16 @@ def process_job(context, job):
     scene = context.scene
     unit = scene.unit_settings.scale_length or 1.0
 
-    if job.get("replace_previous"):
-        n = _remove_previous(names | set(layers))
-        if n:
-            _log(f"replaced {n} previously sent objects")
-
-    before = set(bpy.data.objects)
-    bpy.ops.import_scene.fbx(
+    bridge.validate(everything)
+    layer_ids = {k: bridge.digest([job["source"], "layer", k]) for k in layers}
+    ids = {e["uid"] for e in everything} | set(layer_ids.values())
+    old = [o for o in scene.objects if o.get(TAG) in ids and len(o.users_scene) == 1
+           and not o.library] if job["replace_previous"] else []
+    retained = {}
+    if layers_as in ("EMPTIES", "BOTH"):
+        retained = {o[TAG]: o for o in old if o[TAG] in layer_ids.values()}
+        old = [o for o in old if o[TAG] not in retained]
+    result = bpy.ops.import_scene.fbx(
         filepath=fbx,
         use_custom_normals=True,  # needed to rebuild hard edges, dropped later if not wanted
         use_image_search=False,
@@ -404,17 +436,21 @@ def process_job(context, job):
         ignore_leaf_bones=True,
         automatic_bone_orientation=False,
     )
+    if "FINISHED" not in result:
+        raise RuntimeError("FBX import cancelled")
     new = [ob for ob in bpy.data.objects if ob not in before]
 
     mats, reused = {}, 0
-    reuse = job.get("reuse_materials", True)
+    policy = job["policy"]
+    existing = {m.get("brix_material"): m for m in bpy.data.materials if m.get("brix_material")}
     for key, info in job.get("materials", {}).items():
-        found = bpy.data.materials.get(key) if reuse else None
+        found = bpy.data.materials.get(key) if policy == "NAME" else existing.get(info["uid"]) if policy == "SOURCE" else None
         if found is not None and not found.name.startswith("BRIX"):
             mats[key] = found  # same name already in this file: used as it is
             reused += 1
         else:
             mats[key] = build_material(key, info)
+            mats[key]["brix_material"] = info["uid"]
 
     placed = {}
     for ob in new:
@@ -434,9 +470,11 @@ def process_job(context, job):
             sx = max(abs(v) for v in _matrix(info["matrix"], unit).to_scale()) or 1.0
             ob.empty_display_size = max(float(info.get("size", 1.0)) / unit / 2.0 / sx, 0.001)
         ob.name = info["name"]
-        ob[TAG] = info["name"]
+        ob[TAG] = info["uid"]
         placed[info["name"]] = ob
 
+    if names != set(placed) or len(new) != len(placed):
+        raise RuntimeError("Incomplete FBX import. Missing " + ", ".join(names - set(placed)))
     # Put every object exactly on its Max transform, pivot included: the FBX importer
     # bakes Max pivot offsets differently. Mesh data moves the other way, so nothing shifts.
     world = {ob: ob.matrix_world.copy() for ob in placed.values()}
@@ -447,6 +485,21 @@ def process_job(context, job):
     for ob in sorted(targets, key=_depth):
         ob.matrix_world = targets[ob]
 
+    if job["instances"] != "REALIZE":
+        shared = {}
+        for info in objects:
+            ob = placed[info["name"]]
+            keys = [(info["origin"], core.fingerprint(ob.data, True), tuple(ob.data.materials))]
+            if job["instances"] == "AUTO":
+                keys.append((None, core.fingerprint(ob.data), tuple(ob.data.materials)))
+            match = next((shared[k] for k in keys if k in shared), None)
+            if match:
+                me = ob.data
+                ob.data = match
+                if not me.users:
+                    bpy.data.meshes.remove(me)
+            for key in keys:
+                shared[key] = ob.data
     root = context.view_layer.active_layer_collection.collection
     cache = {}
     use_colls = layers_as in ('COLLECTIONS', 'BOTH')
@@ -454,15 +507,18 @@ def process_job(context, job):
     layer_empty = {}
     if use_empties:
         for lname in layers:
+            if layer_ids[lname] in retained:
+                layer_empty[lname] = retained[layer_ids[lname]]
+                continue
             e = bpy.data.objects.new(lname, None)
             e.empty_display_type = 'CUBE'
             e.empty_display_size = 0.5 / unit
-            e[TAG] = lname
+            e[TAG] = layer_ids[lname]
             (_collection(lname, layers, root, cache) if use_colls else root).objects.link(e)
             layer_empty[lname] = e
         for lname, e in layer_empty.items():
             parent = layer_empty.get(layers.get(lname))
-            if parent is not None:
+            if parent is not None and e not in before:
                 e.parent = parent
     for info in everything:
         ob = placed.get(info["name"])
@@ -480,16 +536,18 @@ def process_job(context, job):
     for m in [m for m in bpy.data.materials if m.name.startswith(prefix) and m.users == 0]:
         bpy.data.materials.remove(m)
 
-    for ob in context.view_layer.objects:
+    for ob in context.selected_objects:
         ob.select_set(False)
     for ob in placed.values():
         if ob.name in context.view_layer.objects:
             ob.select_set(True)
-    if placed:
-        context.view_layer.objects.active = next(iter(placed.values()))
-    missing = [o["name"] for o in everything if o["name"] not in placed]
-    if missing:
-        _log("WARNING: not found after import: " + ", ".join(missing))
+    context.view_layer.objects.active = next((ob for ob in placed.values()
+                                              if ob.name in context.view_layer.objects), None)
+    job["metrics"] = dict(materials=len(mats), reused=reused)
+    if old:
+        _discard(old)
+    for name, ob in placed.items():
+        ob.name = name
     for line in job.get("log", []):
         _log("Max: " + line)
     src = os.path.basename(job.get("max_file") or "") or "unsaved Max scene"

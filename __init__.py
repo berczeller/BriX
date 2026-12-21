@@ -13,6 +13,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
 
 from . import core, receive
+from .max import brix_bridge as bridge
 
 ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
 MAX_DIR = os.path.join(ADDON_DIR, "max")
@@ -80,7 +81,31 @@ class BRIX_Preferences(bpy.types.AddonPreferences):
         row.operator("brix.install_listener", icon='IMPORT')
 
 
+_sessions = {}
+
+
+def _destinations(self, context):
+    live = bridge.destinations("listener")
+    for session in _sessions:
+        if session not in live:
+            _sessions[session] = "Offline"
+    for session, label in live.items():
+        _sessions[session] = label
+    return [("AUTO", "Automatic", "", 0)] + [
+        (session, label, "", i) for i, (session, label) in enumerate(_sessions.items(), 1)]
+
+
 class BRIX_Settings(bpy.types.PropertyGroup):
+    destination: EnumProperty(name="Destination", items=_destinations, options={'SKIP_SAVE'})
+    policy: EnumProperty(name="Materials", items=[(k, v, "") for k, v in bridge.POLICIES])
+    incremental: BoolProperty(name="Send changes only")
+    instances: EnumProperty(name="Instances", items=[
+        ("REALIZE", "Realize all", ""), ("PRESERVE", "Preserve compatible instances", ""),
+        ("AUTO", "Share identical meshes", "")])
+    storage: EnumProperty(name="Texture storage", items=[
+        ("CACHE", "Persistent cache", ""), ("PROJECT", "Project folder", ""), ("CUSTOM", "Custom folder", "")])
+    asset_folder: StringProperty(name="Folder", subtype="DIR_PATH")
+    collect: BoolProperty(name="Collect external textures")
     scope: EnumProperty(
         name="Send",
         items=[('VISIBLE', "Visible Objects", "All visible meshes, curves, text and empties in the view layer"),
@@ -121,15 +146,9 @@ class BRIX_Settings(bpy.types.PropertyGroup):
                     "explicit normals. They look exact, but are lost if you edit topology in Max. "
                     "Off: shading comes from smoothing groups only",
         default=False)
-    reuse_materials: BoolProperty(
-        name="Reuse materials by name",
-        description="If 3ds Max already has a material with the same name, use it as it is "
-                    "instead of building a new one. Off: always rebuild from Blender",
-        default=True)
     replace_previous: BoolProperty(
         name="Replace previous sends",
-        description="In Max, delete objects from earlier BriX sends with the same name "
-                    "before merging, so re-sending updates them instead of duplicating",
+        description="Replace matching BriX IDs after import succeeds",
         default=True)
 
 
@@ -163,17 +182,29 @@ class BRIX_OT_send(bpy.types.Operator):
         if context.mode != 'OBJECT':
             self.report({'ERROR'}, "Switch to Object Mode first")
             return {'CANCELLED'}
-        use_new = s.new_instance or not core.running_listener()
+        try:
+            target = None if s.new_instance else bridge.destination("listener", s.destination)
+        except RuntimeError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        use_new = not target
         if use_new and not os.path.isfile(bpy.path.abspath(prefs(context).max_exe)):
             self.report({'ERROR'}, "No running 3ds Max listener and 3dsmax.exe not found. "
                                    "Set the path in the add-on preferences")
             return {'CANCELLED'}
+        wm = context.window_manager
+        wm.progress_begin(0, 100)
         try:
-            job, rep = core.export_job(context, s)
+            job, rep = core.export_job(context, s, target, wm.progress_update)
         except Exception as e:
             self.report({'ERROR'}, f"BriX export failed: {e}")
             return {'CANCELLED'}
 
+        finally:
+            wm.progress_end()
+        if not job["objects"] and not job["empties"]:
+            self.report({'INFO'}, "No changes to send")
+            return {'FINISHED'}
         for line in rep["log"]:
             print("[BriX]", line)
 
@@ -183,12 +214,13 @@ class BRIX_OT_send(bpy.types.Operator):
                 job_file = core.write_job(job, token)
                 try:
                     launch_max(context, token)
-                except Exception:
+                except Exception as exc:
+                    bridge.launch_failed(job, exc)
                     os.remove(job_file)
                     raise
                 where = "a new 3ds Max" if s.new_instance else "a new 3ds Max (no running Max listener found)"
             else:
-                core.write_job(job, "any")
+                core.write_job(job, target)
                 where = "the running 3ds Max"
         except Exception as e:
             self.report({'ERROR'}, f"BriX: {e}")
@@ -215,7 +247,7 @@ class BRIX_OT_install_listener(bpy.types.Operator):
         try:
             dst = os.path.join(root, "BriX")
             os.makedirs(dst, exist_ok=True)
-            for f in ("brix_max.py", "brix_send.py"):
+            for f in ("brix_max.py", "brix_send.py", "brix_bridge.py"):
                 shutil.copy2(os.path.join(MAX_DIR, f), dst)
             startup = os.path.join(root, "startup")
             os.makedirs(startup, exist_ok=True)
@@ -247,7 +279,19 @@ class BRIX_PT_panel(bpy.types.Panel):
         col.prop(s, "new_instance")
         col.prop(s, "keep_explicit_normals")
         col.prop(s, "replace_previous")
-        col.prop(s, "reuse_materials")
+        if not s.new_instance:
+            col.prop(s, "destination")
+        col.prop(s, "policy")
+        if s.replace_previous:
+            col.prop(s, "incremental")
+        col.prop(s, "instances")
+        col.prop(s, "storage")
+        if s.storage == "CUSTOM":
+            col.prop(s, "asset_folder")
+        col.prop(s, "collect")
+        if bridge._last:
+            col.label(text=bridge.poll())
+            col.operator("brix.report")
         col.prop(s, "include_instances")
         col.prop(s, "collections_as")
         col.prop(s, "weighted_normals")
@@ -271,7 +315,16 @@ class BRIX_PT_panel(bpy.types.Panel):
             col.label(text=receive._state["last"])
 
 
-classes = (BRIX_Preferences, BRIX_Settings, BRIX_OT_send, BRIX_OT_install_listener, BRIX_PT_panel)
+class BRIX_OT_report(bpy.types.Operator):
+    bl_idname = "brix.report"
+    bl_label = "View transfer report"
+
+    def execute(self, context):
+        bridge.open_report()
+        return {'FINISHED'}
+
+
+classes = (BRIX_OT_report, BRIX_Preferences, BRIX_Settings, BRIX_OT_send, BRIX_OT_install_listener, BRIX_PT_panel)
 
 
 def register():

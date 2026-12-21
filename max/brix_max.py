@@ -7,9 +7,8 @@
 
 import json
 import os
-import shutil
 import sys
-import tempfile
+import brix_bridge as bridge
 import time
 import traceback
 
@@ -22,8 +21,8 @@ except ImportError:  # older Max
     from PySide2.QtCore import QTimer
 
 VERSION = "0.3.0"
-JOB_VERSION = 3  # newest job format this listener understands
-JOB_DIR = os.path.join(tempfile.gettempdir(), "BriX")
+JOB_VERSION = bridge.PROTOCOL  # newest job format this listener understands
+JOB_DIR = str(bridge.ROOT)
 POLL_MS = 1000
 APPDATA_ID = 0x42726958  # "BriX": per-node AppData slot holding the Blender object name
 
@@ -121,23 +120,7 @@ def start_listener():
 
 
 def cleanup_old_jobs(max_age_hours=24):
-    """Delete job files, FBX and texture folders older than a day, from either app."""
-    now = time.time()
-    try:
-        files = os.listdir(JOB_DIR)
-    except OSError:
-        return
-    for f in files:
-        p = os.path.join(JOB_DIR, f)
-        try:
-            if now - os.path.getmtime(p) <= max_age_hours * 3600:
-                continue
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.remove(p)
-        except OSError:
-            pass
+    bridge.cleanup(max_age_hours)
 
 
 def stop_listener():
@@ -158,8 +141,7 @@ def _tick():
     if _state["busy"]:
         return
     try:
-        with open(_heartbeat_path(), "w", encoding="utf-8") as fh:
-            json.dump({"version": VERSION, "time": time.time()}, fh)
+        bridge.heartbeat(_heartbeat_path(), VERSION, str(rt.maxFilePath) + str(rt.maxFileName))
     except OSError:
         pass
 
@@ -176,7 +158,7 @@ def _tick():
         except (OSError, ValueError):
             continue
         target = job.get("target", "any")
-        if target != "any" and target != token:
+        if not bridge.accepts(target, token):
             continue
         claimed = path + ".claimed_%d" % os.getpid()
         try:
@@ -185,7 +167,7 @@ def _tick():
             continue
         _state["busy"] = True
         try:
-            process_job(job)
+            bridge.run(job, process_job, claimed)
         except Exception:
             _log("job %s failed:\n%s" % (job.get("id"), traceback.format_exc()))
             try:
@@ -251,8 +233,10 @@ def _tagged_name(node):
     return None if v is None else str(v)
 
 
-def _layer(name, parents, seen=None):
+def _layer(name, parents, cache, seen=None):
     """Layer called `name`, created if needed, nested under its parent collection's layer."""
+    if name in cache:
+        return cache[name]
     layer = rt.LayerManager.getLayerFromName(name)
     if layer is None:
         layer = rt.LayerManager.newLayerFromName(name)
@@ -261,17 +245,18 @@ def _layer(name, parents, seen=None):
     if parent and parent not in seen:
         seen.add(name)
         try:
-            layer.setParent(_layer(parent, parents, seen))
+            layer.setParent(_layer(parent, parents, cache, seen))
         except Exception as e:
             _log("could not nest layer '%s' under '%s': %s" % (name, parent, e))
+    cache[name] = layer
     return layer
 
 
-def _put_on_layer(node, name, parents):
+def _put_on_layer(node, name, parents, cache):
     if not name:
         return
     try:
-        _layer(name, parents).addNode(node)
+        _layer(name, parents, cache).addNode(node)
     except Exception as e:
         _log("could not put '%s' on layer '%s': %s" % (node.name, name, e))
 
@@ -326,19 +311,24 @@ def process_job(job):
          % (len(objects), len(empties), job.get("blend") or "unsaved .blend"))
 
     # collected before replacing old sends, so their materials (and any edits made to them) survive
-    existing = scene_materials() if job.get("reuse_materials", True) else {}
+    bridge.validate(everything)
+    policy = job["policy"]
+    existing = scene_materials(policy) if policy in ("NAME", "SOURCE") else {}
+    ids = {o["uid"] for o in everything}
+    selection = list(rt.selection)
+    before = {}
+    old = []
+    for node in rt.objects:
+        before[node.inode.handle] = node
+        if job["replace_previous"] and _tagged_name(node) in ids:
+            old.append(node)
+    if policy == "SOURCE":
+        existing = {k: existing[v["uid"]] for k, v in job["materials"].items() if v["uid"] in existing}
     builder = MaterialBuilder(job.get("materials", {}), existing)
     placed = {}
     rt.disableSceneRedraw()
     try:
-        if job.get("replace_previous"):
-            old = [n for n in rt.objects if _tagged_name(n) in names]
-            if old:
-                rt.delete(_mxs_array(old))
-                _log("replaced %d previously sent objects" % len(old))
-
         if fbx:
-            before = set(n.inode.handle for n in rt.objects)
             _setup_fbx_import()
             ok = rt.importFile(fbx, rt.Name("noPrompt"), using=rt.FBXIMP)
             if not ok:
@@ -348,7 +338,7 @@ def process_job(job):
             for node in new_nodes:
                 info = by_token.get(str(node.name))
                 if info is None:
-                    continue
+                    raise RuntimeError("Unexpected FBX node " + str(node.name))
                 rt.convertToPoly(node)
                 weighted = info.get("weighted")
                 if weighted or not job.get("keep_explicit_normals"):
@@ -359,18 +349,27 @@ def process_job(job):
                 node.name = info["name"]
                 placed[info["name"]] = node
 
+        meters = float(rt.units.decodeValue("1m"))
+        for info in objects:
+            if "prototype" in info:
+                node = rt.instance(placed[info["prototype"]])
+                node.name = info["name"]
+                node.position = rt.Point3(*[v * meters for v in info["position"]])
+                placed[info["name"]] = node
         if empties:
-            meters = float(rt.units.decodeValue("1m"))
             for info in empties:
                 placed[info["name"]] = _make_dummy(info, meters)
 
+        if names != set(placed):
+            raise RuntimeError("Incomplete FBX import. Missing " + ", ".join(names - set(placed)))
+        layer_cache = {}
         layers = job.get("layers", {})
         for info in everything:
             node = placed.get(info["name"])
             if node is None:
                 continue
-            _tag(node, info["name"])
-            _put_on_layer(node, info.get("layer"), layers)
+            _tag(node, info["uid"])
+            _put_on_layer(node, info.get("layer"), layers, layer_cache)
             p = info.get("parent")
             if p in placed:
                 node.parent = placed[p]  # Max keeps the world transform when parenting
@@ -378,9 +377,17 @@ def process_job(job):
         rt.clearSelection()
         if placed:
             rt.select(_mxs_array(list(placed.values())))
-        missing = [o["name"] for o in everything if o["name"] not in placed]
-        if missing:
-            _log("WARNING: not found after import: " + ", ".join(missing))
+        job["metrics"] = dict(materials=len(builder.cache), reused=len(builder.reused))
+        if old:
+            rt.delete(_mxs_array(old))
+    except Exception:
+        staged = [n for n in rt.objects if n.inode.handle not in before]
+        if staged:
+            rt.delete(_mxs_array(staged))
+        rt.clearSelection()
+        if selection:
+            rt.select(_mxs_array(selection))
+        raise
     finally:
         rt.enableSceneRedraw()
         rt.redrawViews()
@@ -391,6 +398,7 @@ def process_job(job):
         rt.displayTempPrompt("BriX: " + msg, 5000)
     except Exception:
         pass
+    return msg
 
 
 def _apply_materials(node, info, builder):
@@ -485,7 +493,7 @@ def _channel_map(path, channel, name):
     return cc
 
 
-def scene_materials():
+def scene_materials(policy):
     """name -> material for every material on a scene node, sub-materials included.
     Multi/Sub-Object containers are skipped: only real materials are matched by name."""
     found = {}
@@ -502,7 +510,9 @@ def scene_materials():
         if rt.classOf(m) == rt.Multimaterial:
             stack.extend(m.materialList)
         else:
-            found.setdefault(str(m.name), m)
+            key = rt.getAppData(m, APPDATA_ID + 1) if policy == "SOURCE" else m.name
+            if key:
+                found.setdefault(str(key), m)
     return found
 
 
@@ -549,6 +559,7 @@ class MaterialBuilder(object):
         info = self.infos.get(name, {"name": name, "textures": {}})
         m = self._new_mat(name, spec_gloss="specular" in (info.get("channels") or {}))
         self._fill(m, info)
+        rt.setAppData(m, APPDATA_ID + 1, info["uid"])
         self.cache[name] = m
         return m
 

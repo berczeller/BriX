@@ -5,6 +5,8 @@
 # tagged, describes the materials in a job file and hands it to the Blender add-on.
 
 import glob
+import hashlib
+import brix_bridge as bridge
 import json
 import os
 import re
@@ -23,7 +25,7 @@ except ImportError:  # older Max
 import brix_max
 
 VERSION = brix_max.VERSION
-JOB_VERSION = 3
+JOB_VERSION = bridge.PROTOCOL
 JOB_DIR = brix_max.JOB_DIR
 HEARTBEAT_MAX_AGE = 10.0
 TEMP_PREFIX = "BRIX"
@@ -33,7 +35,9 @@ DEFAULTS = {
     "new_instance": False,
     "keep_explicit_normals": False,
     "replace_previous": True,
-    "reuse_materials": True,
+    "policy": "NAME",
+    "instances": "REALIZE",
+    "incremental": False,
     "layers_as": "COLLECTIONS",
     "weighted_normals": "AUTO",
     "blender_exe": "",
@@ -350,16 +354,22 @@ def material_info(m, log):
     return info
 
 
-def _sub_for_id(mat, mid):
+def _sub_for_id(mat, mid, cache):
     """The sub-material Max draws for face ID `mid`."""
     if mat is None or rt.classOf(mat) != rt.Multimaterial:
         return mat
-    ids = list(mat.materialIDList)
-    subs = list(mat.materialList)
+    handle = rt.getHandleByAnim(mat)
+    if handle not in cache:
+        subs = list(mat.materialList)
+        table = {}
+        for key, value in zip(mat.materialIDList, subs):
+            table.setdefault(int(key), value)
+        cache[handle] = table, subs
+    table, subs = cache[handle]
     if not subs:
         return None
-    if mid in ids:
-        return subs[ids.index(mid)]
+    if mid in table:
+        return table[mid]
     return subs[(mid - 1) % len(subs)]  # Max wraps IDs past the last sub-material
 
 
@@ -422,8 +432,43 @@ def _helper_info(node, meters):
     return {"display": "PLAIN_AXES", "size": 1.0}
 
 
-def export_job(settings):
+def _identity(obj):
+    key = brix_max.APPDATA_ID + 2
+    value = rt.getAppData(obj, key)
+    if not value:
+        value = uuid.uuid4().hex
+        rt.setAppData(obj, key, value)
+    return str(value)
+
+
+def _geometry(node):
+    mesh = rt.snapshotAsMesh(node)
+    h = hashlib.sha256()
+    def point(v):
+        h.update(("%r,%r,%r;" % (v.x, v.y, v.z)).encode())
+    try:
+        for i in range(1, mesh.numverts + 1):
+            point(rt.getVert(mesh, i))
+        for i in range(1, mesh.numfaces + 1):
+            point(rt.getFace(mesh, i))
+            h.update(("%s/%s;" % (rt.getFaceMatID(mesh, i), rt.getFaceSmoothGroup(mesh, i))).encode())
+            for normal in rt.meshop.getFaceRNormals(mesh, i):
+                point(normal)
+        for channel in range(-2, rt.meshop.getNumMaps(mesh)):
+            if rt.meshop.getMapSupport(mesh, channel):
+                h.update(str(channel).encode())
+                for i in range(1, rt.meshop.getNumMapVerts(mesh, channel) + 1):
+                    point(rt.meshop.getMapVert(mesh, channel, i))
+                for i in range(1, mesh.numfaces + 1):
+                    point(rt.meshop.getMapFace(mesh, channel, i))
+        return h.hexdigest()
+    finally:
+        rt.delete(mesh)
+
+
+def export_job(settings, target=None, progress=None):
     """Export the FBX and build the job (not written yet). Returns (job dict, report dict)."""
+    start = time.perf_counter()
     rt.execute(_MXS)
     log = []
     nodes = collect_nodes(settings["scope"])
@@ -445,6 +490,10 @@ def export_job(settings):
     restore = []        # (node, name, material)
     pairs = []          # (node, job entry)
     count = {"mat": 0}
+    sub_cache = {}
+    mat_ids = set()
+    file = os.path.join(str(rt.maxFilePath), str(rt.maxFileName)) if str(rt.maxFileName) else ""
+    source = bridge.digest([file or bridge.SESSION, _identity(rt.rootNode)])
 
     def mat_key(mat):
         h = rt.getHandleByAnim(mat)
@@ -456,6 +505,12 @@ def export_job(settings):
             mat_keys[h] = key
             mat_infos[key] = material_info(mat, log)
             mat_infos[key]["name"] = key
+            uid = _identity(mat)
+            if uid in mat_ids:
+                uid = uuid.uuid4().hex
+                rt.setAppData(mat, brix_max.APPDATA_ID + 2, uid)
+            mat_ids.add(uid)
+            mat_infos[key]["uid"] = bridge.digest([source, "material", uid])
         return mat_keys[h]
 
     def unique(name):
@@ -469,12 +524,15 @@ def export_job(settings):
     with pymxs.undo(False):
         try:
             for i, node in enumerate(nodes, 1):
+                if progress and (i == 1 or i % 20 == 0 or i == len(nodes)):
+                    progress("Preparing %d / %d" % (i, len(nodes)))
                 name = unique(str(node.name))
                 layer = str(node.layer.name)
                 tm3 = node.transform
                 rows = [[float(v.x), float(v.y), float(v.z)] for v in (tm3.row1, tm3.row2, tm3.row3, tm3.row4)]
                 rows[3] = [v / meters for v in rows[3]]
                 entry = {"name": name, "layer": None if layer == default_layer else layer, "matrix": rows}
+                entry["uid"] = bridge.digest([source, _kind(node), _identity(node), int(node.inode.handle)])
                 restore.append((node, str(node.name), node.material))
                 pairs.append((node, entry))
                 if _kind(node) == "helper":
@@ -484,6 +542,9 @@ def export_job(settings):
                     node.name = token
                     continue
                 token = "%s%s_O%05d" % (TEMP_PREFIX, short, i)
+                entry["origin"] = int(rt.getHandleByAnim(node.baseObject))
+                if settings["incremental"]:
+                    entry["geometry"] = _geometry(node)
                 mat = node.material
                 ids = sorted(int(x) for x in rt.brix_usedIDs(node)) or [1]
                 # one temporary sub-material per face ID, named with a token, so Blender
@@ -496,7 +557,7 @@ def export_job(settings):
                     sub = rt.StandardMaterial(name=stoken)
                     rt.brix_setSub(tm, k, sub, stoken)
                     tm.materialIDList[k - 1] = mid
-                    real = _sub_for_id(mat, mid)
+                    real = _sub_for_id(mat, mid, sub_cache)
                     slots.append({"token": stoken, "id": mid,
                                   "material": mat_key(real) if real is not None else None})
                 node.material = tm
@@ -504,11 +565,24 @@ def export_job(settings):
                 entry.update(token=token, slots=slots, weighted=_weighted_info(node, weighted_mode))
                 objects_out.append(entry)
 
-            _setup_fbx_export()
-            rt.select(brix_max._mxs_array(nodes))
-            ok = rt.exportFile(fbx_path, rt.Name("noPrompt"), selectedOnly=True, using=rt.FBXEXP)
-            if not ok:
-                raise RuntimeError("3ds Max FBX exporter reported a failure")
+            by_handle = {rt.getHandleByAnim(n): e["name"] for n, e in pairs}
+            for node, entry in pairs:
+                parent = node.parent
+                entry["parent"] = by_handle.get(rt.getHandleByAnim(parent)) if parent is not None else None
+            job = dict(version=JOB_VERSION, max_version=VERSION, id=job_id, source=source, units=meters,
+                       max_file=file, fbx=fbx_path, objects=objects_out, helpers=helpers_out,
+                       materials=mat_infos, layers=layers, log=log)
+            for key in ("keep_explicit_normals", "replace_previous", "policy", "layers_as", "instances"):
+                job[key] = settings[key]
+            keep = bridge.plan(job, target, settings["incremental"])
+            if keep:
+                if progress:
+                    progress("Writing FBX")
+                _setup_fbx_export()
+                rt.select(brix_max._mxs_array([n for n, e in pairs if e["uid"] in keep]))
+                ok = rt.exportFile(fbx_path, rt.Name("noPrompt"), selectedOnly=True, using=rt.FBXEXP)
+                if not ok or not os.path.isfile(fbx_path):
+                    raise RuntimeError("3ds Max FBX exporter reported a failure")
         finally:
             for node, name, mat in restore:
                 node.name = name
@@ -517,51 +591,27 @@ def export_job(settings):
             if sel:
                 rt.select(brix_max._mxs_array(sel))
 
-    # parents by sent name; a parent that isn't sent leaves its child at the root
-    by_handle = {rt.getHandleByAnim(node): entry["name"] for node, entry in pairs}
-    for node, entry in pairs:
-        p = node.parent
-        entry["parent"] = by_handle.get(rt.getHandleByAnim(p)) if p is not None else None
-
-    job = {
-        "version": JOB_VERSION,
-        "max_version": VERSION,
-        "id": job_id,
-        "fbx": fbx_path,
-        "max_file": os.path.join(str(rt.maxFilePath), str(rt.maxFileName)) if str(rt.maxFileName) else "",
-        "keep_explicit_normals": bool(settings["keep_explicit_normals"]),
-        "replace_previous": bool(settings["replace_previous"]),
-        "reuse_materials": bool(settings["reuse_materials"]),
-        "layers_as": settings["layers_as"],
-        "objects": objects_out,
-        "helpers": helpers_out,
-        "layers": layers,
-        "materials": mat_infos,
-        "log": log,
-    }
-    report = {"objects": len(objects_out), "helpers": len(helpers_out), "materials": len(mat_infos),
-              "log": log}
+    job["export_seconds"] = time.perf_counter() - start
+    report = {key: len(job[key]) for key in ("objects", "helpers", "materials")}
+    report["log"] = log
     return job, report
 
 
 def write_job(job, target):
-    job["target"] = target
-    final = os.path.join(JOB_DIR, job["id"] + ".bjob")
-    tmp = final + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(job, fh, indent=1)
-    os.replace(tmp, final)
-    return final
+    return bridge.publish(job, target, ".bjob")
 
 
-def send(settings):
+def send(settings, progress=None):
     """Export and hand the job to Blender. Returns a one-line summary."""
-    use_new = settings["new_instance"] or not running_blender()
+    target = None if settings["new_instance"] else bridge.destination("blender", settings.get("target"))
+    use_new = not target
     exe = find_blender(settings) if use_new else ""
     if use_new and not exe:
         raise RuntimeError("No running Blender with BriX found and blender.exe not found. "
                            "Set the Blender path in the BriX panel settings")
-    job, rep = export_job(settings)
+    job, rep = export_job(settings, target, progress)
+    if not job["objects"] and not job["helpers"]:
+        return "No changes to send"
     for line in rep["log"]:
         _log(line)
     if use_new:
@@ -569,12 +619,13 @@ def send(settings):
         path = write_job(job, token)
         try:
             launch_blender(exe, token)
-        except Exception:
+        except Exception as exc:
+            bridge.launch_failed(job, exc)
             os.remove(path)
             raise
         where = "a new Blender"
     else:
-        write_job(job, "any")
+        write_job(job, target)
         where = "the running Blender"
     notes = ", %d note(s) in the MAXScript Listener" % len(rep["log"]) if rep["log"] else ""
     helpers = ", %d helpers" % rep["helpers"] if rep["helpers"] else ""
@@ -619,13 +670,14 @@ class BrixPanel(QtWidgets.QWidget):
         self.keep_explicit.setToolTip("Bring the exact Max normals into Blender as custom normals. "
                                       "Off: shading comes from smoothing groups only")
         self.replace = QtWidgets.QCheckBox("Replace previous sends")
-        self.replace.setToolTip("In Blender, delete objects from earlier BriX sends with the same "
-                                "name before importing, so re-sending updates them")
-        self.reuse = QtWidgets.QCheckBox("Reuse materials by name")
-        self.reuse.setToolTip("If Blender already has a material with the same name, use it as it is "
-                              "instead of building a new one. Off: always rebuild from Max")
+        self.replace.setToolTip("Replace matching BriX IDs after import succeeds")
+        self.incremental = QtWidgets.QCheckBox("Send changes only")
+        self.destination = _combo([("AUTO", "Automatic")], "AUTO", "Receiving Blender session")
+        self.policy = _combo(bridge.POLICIES, s["policy"], "Material matching")
+        self.instances = _combo([("REALIZE", "Realize all"), ("PRESERVE", "Preserve compatible instances"),
+                                 ("AUTO", "Share identical meshes")], s["instances"], "Mesh sharing")
         for box, key in ((self.new_instance, "new_instance"), (self.keep_explicit, "keep_explicit_normals"),
-                         (self.replace, "replace_previous"), (self.reuse, "reuse_materials")):
+                         (self.replace, "replace_previous"), (self.incremental, "incremental")):
             box.setChecked(bool(s[key]))
             lay.addWidget(box)
 
@@ -636,6 +688,12 @@ class BrixPanel(QtWidgets.QWidget):
         self.weighted = _combo(_WEIGHTED, s["weighted_normals"],
                                "Add a Blender Weighted Normal modifier, so the normals stay weighted "
                                "while you edit the mesh in Blender")
+        form.addRow("Destination", self.destination)
+        form.addRow("Materials", self.policy)
+        form.addRow("Instances", self.instances)
+        report = QtWidgets.QPushButton("View transfer report")
+        report.clicked.connect(lambda: bridge.open_report())
+        form.addRow(report)
         form.addRow("Layers", self.layers_as)
         form.addRow("Weighted normals", self.weighted)
         lay.addLayout(form)
@@ -662,9 +720,9 @@ class BrixPanel(QtWidgets.QWidget):
         lay.addWidget(box)
         lay.addStretch(1)
 
-        for w in (self.scope, self.layers_as, self.weighted):
+        for w in (self.scope, self.layers_as, self.weighted, self.instances, self.policy):
             w.currentIndexChanged.connect(self.store)
-        for w in (self.new_instance, self.keep_explicit, self.replace, self.reuse):
+        for w in (self.new_instance, self.keep_explicit, self.replace, self.incremental):
             w.toggled.connect(self.store)
         self.exe.editingFinished.connect(self.store)
 
@@ -682,11 +740,27 @@ class BrixPanel(QtWidgets.QWidget):
         s["new_instance"] = self.new_instance.isChecked()
         s["keep_explicit_normals"] = self.keep_explicit.isChecked()
         s["replace_previous"] = self.replace.isChecked()
-        s["reuse_materials"] = self.reuse.isChecked()
+        s["policy"] = self.policy.currentData()
+        s["instances"] = self.instances.currentData()
+        s["incremental"] = self.incremental.isChecked()
         s["blender_exe"] = self.exe.text().strip()
         save_settings(s)
 
     def refresh(self):
+        live = bridge.destinations("blender")
+        for i in range(1, self.destination.count()):
+            if self.destination.itemData(i) not in live:
+                self.destination.setItemText(i, "Offline")
+        for key, label in live.items():
+            idx = self.destination.findData(key)
+            if idx < 0:
+                self.destination.addItem(label, key)
+            else:
+                self.destination.setItemText(idx, label)
+        result = bridge.poll()
+        if result:
+            self.status.setText(result)
+            return
         v = running_blender()
         if v is None:
             self.status.setText("Blender: not detected")
@@ -707,7 +781,10 @@ class BrixPanel(QtWidgets.QWidget):
         self.store()
         self.send_btn.setEnabled(False)
         try:
-            msg = send(self.settings)
+            def progress(message):
+                self.status.setText(message)
+                self.status.repaint()
+            msg = send(dict(self.settings, target=self.destination.currentData()), progress)
             _log(msg)
             rt.displayTempPrompt("BriX: " + msg, 5000)
             self.status.setText(msg[0].upper() + msg[1:])
